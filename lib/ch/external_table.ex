@@ -8,25 +8,34 @@ defmodule Ch.ExternalTable do
   query parameters: URL parameters are limited by the maximum URL length and each
   `multipart: true` parameter is limited by the maximum size of a form field.
 
-  Pass external tables to `Ch.query/4` with the `:external` option. ClickHouse makes each
-  table available under its name for the duration of that one query only:
+  Pass external tables as query parameters (referenced with `{name:Identifier}` or
+  `{$0:Identifier}`). ClickHouse makes each table available under its name for the
+  duration of that one query only:
 
-      ids = [[1], [2], [3]]
-      ids_table = Ch.ExternalTable.new(:ids, [id: "UInt64"], ids)
+      ids = Ch.ExternalTable.values(:ids, "UInt64", [1, 2, 3])
 
       Ch.query!(
         pool,
-        "SELECT count() FROM events WHERE user_id IN ids AND site_id = {site_id:UInt64}",
-        %{"site_id" => 1},
-        external: [ids_table]
+        "SELECT count() FROM events WHERE user_id IN {ids:Identifier} AND site_id = {site_id:UInt64}",
+        %{"ids" => ids, "site_id" => 1}
       )
 
-  External tables are sent as files in a `multipart/form-data` request body, so the
-  `:external` option implies `multipart: true`. Query parameters are sent in the
-  same body and keep working as usual.
+  For multiple columns, pass a list of `{column, type}` pairs and rows of values:
+
+      users = Ch.ExternalTable.new(:users, [id: "UInt64", name: "String"], [[1, "ann"], [2, "bob"]])
+
+      Ch.query!(
+        pool,
+        "SELECT u.name FROM {users:Identifier} AS u ORDER BY u.id",
+        %{"users" => users}
+      )
+
+  External tables are sent as files in a `multipart/form-data` request body, so sending
+  any external table implies `multipart: true` (and raises `ArgumentError` with
+  `multipart: false`). Query parameters are sent in the same body and keep working as usual.
 
   The request body can't hold both external tables and INSERT data. To insert the rows of
-  an external table, use `INSERT INTO table SELECT ... FROM external_table`.
+  an external table, use `INSERT INTO table SELECT ... FROM {ext:Identifier}`.
 
   > #### Name collisions {: .warning}
   >
@@ -41,7 +50,7 @@ defmodule Ch.ExternalTable do
   defstruct [:name, :structure, :format, :data]
 
   @typedoc """
-  An external table, built with `new/3` or `raw/4`.
+  An external table, built with `new/3`, `values/3`, or `raw/4`.
   """
   @opaque t :: %__MODULE__{
             name: String.t(),
@@ -50,27 +59,58 @@ defmodule Ch.ExternalTable do
             data: iodata
           }
 
+  @typep column_type :: String.t() | atom | tuple
+  @typep columns :: [{atom | String.t(), column_type}, ...]
+
   @doc """
   Builds an external table from rows, encoded with `Ch.RowBinary`.
 
-  `columns` is a keyword list (or a list of `{name, type}` tuples) of column names and
-  ClickHouse types, e.g. `[id: "UInt64", name: "String"]`. The types are the same as
+  `columns` is a non-empty keyword list (or list of `{name, type}` tuples) of column names
+  and ClickHouse types, e.g. `[id: "UInt64", name: "String"]`. The types are the same as
   the ones accepted by `Ch.RowBinary.encode_rows/2`.
 
   `rows` is a list of rows, where each row is a list of column values in the order of
-  `columns`. The rows are encoded right away.
+  `columns`. The data is encoded right away.
 
   ## Examples
 
-      Ch.ExternalTable.new(:ids, [id: "UInt64"], [[1], [2], [3]])
+      Ch.ExternalTable.new(:users, [id: "UInt64", name: "String"], [[1, "ann"], [2, "bob"]])
 
   """
-  @spec new(atom | String.t(), [{atom | String.t(), String.t() | atom | tuple}], [[term]]) :: t
-  def new(name, columns, rows) when is_list(columns) and is_list(rows) do
+  @spec new(atom | String.t(), columns, [[term]]) :: t
+  def new(name, [_ | _] = columns, rows) when is_list(rows) do
     name = validate_name!(name)
     structure = Enum.map_join(columns, ", ", &column_definition/1)
     types = Enum.map(columns, fn {_name, type} -> type end)
     data = RowBinary.encode_rows(rows, types)
+    %__MODULE__{name: name, structure: structure, format: "RowBinary", data: data}
+  end
+
+  def new(_name, [], rows) when is_list(rows) do
+    raise ArgumentError, "external table must have at least one column"
+  end
+
+  @doc """
+  Builds a single-column external table from a flat list of values, encoded with
+  `Ch.RowBinary`.
+
+  Values are stored in column `_1`. The type is the same as the ones accepted by
+  `Ch.RowBinary.encode_rows/2`. The data is encoded right away.
+
+  ## Examples
+
+      Ch.ExternalTable.values(:ids, "UInt64", [1, 2, 3])
+
+  """
+  @spec values(atom | String.t(), column_type, [term]) :: t
+  def values(name, type, values)
+      when (is_binary(type) or (is_atom(type) and type not in [nil, true, false]) or
+              is_tuple(type)) and
+             is_list(values) do
+    name = validate_name!(name)
+    structure = IO.iodata_to_binary(column_definition({:_1, type}))
+    [enc_type] = RowBinary.encoding_types([type])
+    data = encode_column(values, enc_type)
     %__MODULE__{name: name, structure: structure, format: "RowBinary", data: data}
   end
 
@@ -97,6 +137,19 @@ defmodule Ch.ExternalTable do
     %__MODULE__{name: validate_name!(name), structure: structure, format: format, data: data}
   end
 
+  @doc """
+  Returns the table name of an external table.
+  """
+  @spec name(t) :: String.t()
+  def name(%__MODULE__{name: name}), do: name
+
+  @doc """
+  Returns the table name of an external table, or `:error` for other terms.
+  """
+  @spec fetch_name(term) :: {:ok, String.t()} | :error
+  def fetch_name(%__MODULE__{name: name}), do: {:ok, name}
+  def fetch_name(_other), do: :error
+
   @doc false
   @spec query_params(t) :: [{String.t(), String.t()}]
   def query_params(%__MODULE__{name: name, structure: structure, format: format}) do
@@ -119,11 +172,29 @@ defmodule Ch.ExternalTable do
     ]
   end
 
-  defp column_definition({name, type}) do
-    type = if is_binary(type), do: type, else: Ch.Types.encode(type)
+  defp encode_column([value | rest], type) do
+    [RowBinary.encode(type, value) | encode_column(rest, type)]
+  end
+
+  defp encode_column([] = done, _type), do: done
+
+  defp column_definition({name, type})
+       when (is_atom(name) and name not in [nil, true, false]) or
+              (is_binary(name) and byte_size(name) > 0) do
+    type = encode_column_type(type)
     escaped = String.replace(to_string(name), ["\\", "`"], &("\\" <> &1))
     [?`, escaped, "` ", type]
   end
+
+  defp column_definition(other) do
+    raise ArgumentError,
+          "expected column to be a {name, type} tuple with a non-empty column name, " <>
+            "got: #{inspect(other)}"
+  end
+
+  defp encode_column_type(type) when is_binary(type), do: type
+  defp encode_column_type(:binary), do: "String"
+  defp encode_column_type(type), do: Ch.Types.encode(type)
 
   # The name is used in the `content-disposition` header of the multipart body
   # and in the `<name>_structure` and `<name>_format` URL parameters.
@@ -141,5 +212,21 @@ defmodule Ch.ExternalTable do
     raise ArgumentError,
           "external table name must be an atom or a string that starts with a letter or " <>
             "an underscore and contains only letters, digits, and underscores, got: #{inspect(name)}"
+  end
+
+  defimpl Inspect do
+    import Inspect.Algebra
+
+    def inspect(%Ch.ExternalTable{name: name, structure: structure, format: format}, opts) do
+      concat([
+        "#Ch.ExternalTable<",
+        to_doc(name, opts),
+        ", ",
+        to_doc(structure, opts),
+        ", format: ",
+        to_doc(format, opts),
+        ">"
+      ])
+    end
   end
 end
