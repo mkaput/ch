@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add `Ch.ExternalTable` to send [external data](https://clickhouse.com/docs/engines/table-engines/special/external-data) as query parameters (`{name:Identifier}` / `{$0:Identifier}`), e.g. to filter by millions of ids.
 - Fix RowBinary encoding of empty `Dynamic` arrays, which omitted the array-length byte and made ClickHouse reject the value (`Serialization is not implemented for type Nothing`). https://github.com/plausible/ch/pull/474
 
 ## 0.9.3 (2026-10-15)
