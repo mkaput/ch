@@ -229,12 +229,14 @@ defmodule Ch.RowBinary do
     raise ArgumentError, "invalid Int8: #{inspect(term)}"
   end
 
+  @binary_integers []
   for size <- [16, 32, 64, 128, 256] do
     unsigned_max = (1 <<< size) - 1
     signed_min = -(1 <<< (size - 1))
     signed_max = (1 <<< (size - 1)) - 1
     uint = :"u#{size}"
     int = :"i#{size}"
+    @binary_integers [uint, int | @binary_integers]
 
     def encode(unquote(uint), u) when is_integer(u) and u >= 0 and u <= unquote(unsigned_max) do
       <<u::unquote(size)-little>>
@@ -307,7 +309,13 @@ defmodule Ch.RowBinary do
   def encode(:boolean, nil), do: 0
 
   def encode({:array, type}, [_ | _] = l) do
-    [encode(:varint, length(l)) | encode_many(l, type)]
+    count = length(l)
+
+    if count >= 64 and type in @binary_integers do
+      [encode(:varint, count), encode_integers(l, type, <<>>)]
+    else
+      [encode(:varint, count) | encode_many(l, type)]
+    end
   end
 
   def encode({:array, _type}, []), do: 0
@@ -543,6 +551,12 @@ defmodule Ch.RowBinary do
 
   defp encode_many([el | rest], type), do: [encode(type, el) | encode_many(rest, type)]
   defp encode_many([] = done, _type), do: done
+
+  defp encode_integers([el | rest], type, acc) do
+    encode_integers(rest, type, <<acc::binary, encode(type, el)::binary>>)
+  end
+
+  defp encode_integers([], _type, acc), do: acc
 
   defp encode_many_kv([{key, value} | rest], key_type, value_type) do
     [

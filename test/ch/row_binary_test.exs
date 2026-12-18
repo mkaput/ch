@@ -280,6 +280,21 @@ defmodule Ch.RowBinaryTest do
       end
     end
 
+    test "large integer arrays preserve element order, nil defaults and length prefixes" do
+      ints = List.duplicate(-2, 62) ++ [nil, 258]
+      uints = Enum.to_list(1..128)
+      encoded = encode_row([ints, uints], ["Array(Int16)", "Array(UInt64)"])
+
+      assert IO.iodata_to_binary(encoded) ==
+               IO.iodata_to_binary([
+                 64,
+                 :binary.copy(<<254, 255>>, 62),
+                 <<0, 0, 2, 1>>,
+                 <<128, 1>>,
+                 for(i <- uints, do: <<i::64-little>>)
+               ])
+    end
+
     test "map" do
       assert encode({:map, :string, :string}, []) == 0
       assert encode_to_binary({:map, :string, :string}, %{}) == <<0>>
@@ -552,6 +567,12 @@ defmodule Ch.RowBinaryTest do
     # https://github.com/plausible/ch/issues/166
     test "for varint" do
       assert_raise ArgumentError, "invalid varint: -1", fn -> encode(:varint, -1) end
+    end
+
+    test "for an out-of-range value in a large integer array" do
+      assert_raise ArgumentError, "invalid UInt16: 65536", fn ->
+        encode_row([List.duplicate(1, 63) ++ [65536]], ["Array(UInt16)"])
+      end
     end
 
     test "for UInt8" do
